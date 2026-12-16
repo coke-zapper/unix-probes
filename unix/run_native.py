@@ -115,6 +115,10 @@ FOLLOWUP = {"tty_master": ("queues-other-ways",)}     # the cases added after th
 def second(runs, out, notes, py):
     """The second batch."""
     darwin = os.uname().sysname == "Darwin"
+    if os.uname().sysname == "Linux":                 # no kqueue; proc_state, traced and refuse are written for Darwin and the BSDs
+        run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
+        run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        return
     for name in ("kq_signal", "kq_proc", "kq_tty", "proc_state"):
         run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 900)
     env = dict(os.environ)
@@ -136,6 +140,7 @@ def second(runs, out, notes, py):
     uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
     run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(uid)), 300)
     run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
+    run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
 
 
 def third(runs, out, notes):
@@ -183,7 +188,20 @@ def sessid(runs, out, notes):
 
 FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg")
 LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2"]), ("lastslave", ["devtty", "bare"]),
-           ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"])]
+           ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"]),
+           ("pidfdstate", ["life", "exec", "other"])]
+
+
+def linux_c(runs, out, notes, names=None):
+    """The C probes of unix/linux, all of them or those named; on Linux alone."""
+    if os.uname().sysname != "Linux":
+        return
+    for name, cases in LINUX_C:
+        exe = build(out, HERE / "linux" / f"{name}.c", name, notes) if names is None or name in names else None
+        for case in cases if exe else []:
+            for n in range(1, runs + 1):
+                args = ([case] if case else []) + [str(n)]
+                run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
 
 
 def work(runs, out, only="all"):
@@ -213,6 +231,8 @@ def work(runs, out, only="all"):
     elif only == "python":
         for name in FIRST:
             run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
+    elif only == "pidfdstate":
+        linux_c(runs, out, notes, ("pidfdstate",))
     elif only == "sidreuse":
         exe = build(out, HERE / "c" / "sidreuse.c", "sidreuse", notes)
         if exe:
@@ -221,13 +241,7 @@ def work(runs, out, only="all"):
         sessid(runs, out, notes)
         for name in FIRST:
             run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
-        if sysname == "Linux":
-            for name, cases in LINUX_C:
-                exe = build(out, HERE / "linux" / f"{name}.c", name, notes)
-                for case in cases if exe else []:
-                    for n in range(1, runs + 1):
-                        args = ([case] if case else []) + [str(n)]
-                        run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
+        linux_c(runs, out, notes)
     exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only in ("all", "pidreuse") else None
     if exe:
         sudo = sysname == "Linux" and has_sudo()
@@ -242,8 +256,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "second", "followup", "third", "both"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, second, followup, third or both")
+    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "second", "followup", "third", "both"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
