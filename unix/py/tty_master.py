@@ -13,6 +13,19 @@ leader-killed       L is killed by SIGKILL
 clocal-set          the terminal has CLOCAL set; the top process closes the master; L, F, B and D live. D, a fourth
                     process of the session in a group of its own, opens /dev/tty before and after; then L exits.
 clocal-clear        the same with CLOCAL clear
+clocal-set-first-open, clocal-clear-first-open
+                    the same two, but D's open after the master's close is the first open of /dev/tty that any
+                    process of the session makes
+open-ctty           a process that has just called setsid opens the slave by its path, without O_NOCTTY, and then
+                    opens /dev/tty; no process has the terminal for its controlling terminal before
+open-ctty-noctty    the same, the first open with O_NOCTTY
+revoke-live         a process of its own, which holds no descriptor of the pair, calls revoke on the slave's path
+                    while L, F, B and D live and nothing is unread
+input-full-cooked   F does not read; the top process writes "a" to the master, 256 bytes a write, until a write is
+                    refused or 65,536 bytes are taken; then it reads the master until nothing is left
+input-full-raw      the same after F has put the terminal into raw mode (cfmakeraw)
+pair                a pair made with posix_openpt, grantpt and unlockpt: the slave's mode and owner, an open of the
+                    slave before unlockpt, posix_openpt with O_CLOEXEC, and the slave's path after the master's close
 master-pgrp         tcgetpgrp on the master, stage by stage
 outq                TIOCOUTQ and FIONREAD with 10 bytes of output unread
 slave-close-*       L, alone, closes its slave descriptor, the only one there is: unread (after writing 10 bytes that
@@ -35,6 +48,7 @@ master-pgrp and outq, and blocking in the others.
 import ctypes
 import fcntl
 import os
+import select
 import signal
 import struct
 import sys
@@ -86,6 +100,11 @@ def raw_open(path, flags):
     ctypes.set_errno(0)
     fd = LIBC.open(path.encode(), flags)
     return fd, (None if fd >= 0 else kit.en(ctypes.get_errno()))
+
+
+def revoke(path):
+    ctypes.set_errno(0)
+    return "ok" if LIBC.revoke(path.encode()) == 0 else kit.en(ctypes.get_errno())
 
 
 class Session:
@@ -187,6 +206,12 @@ class Session:
             r = kit.attempt(os.tcsetpgrp, slave, state["kids"]["F"])
         elif c == "z":
             r = size(slave, 31, 101)
+        elif c == "R":
+            a = termios.tcgetattr(slave)
+            a[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.PARMRK | termios.ISTRIP | termios.INLCR | termios.IGNCR | termios.ICRNL | termios.IXON)
+            a[1] &= ~termios.OPOST
+            a[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
+            r = ok(termios.tcsetattr, slave, termios.TCSANOW, a)
         else:
             r = "?"
         log.put(who, f"answer {r}")
@@ -277,8 +302,8 @@ def leader_killed(s):
     return out
 
 
-def clocal(s):
-    out = [f"D's open of /dev/tty, the master open: {s.ask('D', 't')}"]
+def clocal(s, prior=True):
+    out = [f"D's open of /dev/tty, the master open: {s.ask('D', 't')}"] if prior else []
     t = time.monotonic()
     s.close_master()
     out.append(f"at the master's close: {s.got(t)}")
@@ -299,6 +324,112 @@ def clocal(s):
         r = kit._wait(s.leader, 2.0)
         out.append(f"D is killed, L after that: {r}, {time.monotonic() - t:.3f} s later" if r else "D is killed, L after that: cannot be reaped 2 s later")
     return out
+
+
+def open_ctty(noctty):
+    def f():
+        master, slave = os.openpty()
+        name = os.ttyname(slave)
+        os.close(slave)
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(master)
+            os.setsid()
+            fd, err = raw_open(name, os.O_RDWR | (os.O_NOCTTY if noctty else 0))
+            tty, tty_err = raw_open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+            fg = kit.attempt(os.tcgetpgrp, fd) if fd >= 0 else "not asked"
+            text = (f"its open of the slave: {err or 'ok'}; its open of /dev/tty then: {tty_err or 'ok'}; "
+                    f"tcgetpgrp on the slave: {'its own group' if fg == str(os.getpid()) else ('the number ' + fg if fg.isdigit() else fg)}")
+            os.write(w, text.encode())
+            os._exit(0)
+        os.close(w)
+        try:
+            ready = select.select([r], [], [], 3)[0]
+            return os.read(r, 1024).decode().split("; ") if ready else ["the process's report: not returned 3 s later"]
+        finally:
+            kit.end_all([pid])
+            kit._wait(pid, 2.0)
+            os.close(r), os.close(master)
+    return f
+
+
+def revoke_live(s):
+    aside = kit.Aside(lambda: revoke(s.name), close=[s.master])
+    t = time.monotonic()
+    out = [f"revoke on the slave's path: {aside.result(2.0) or 'not returned 2 s later'}", f"recorded within 0.5 s: {s.got(t)}"]
+    out += [f"F's read of the slave: {s.ask('F', 'r')}", f"F's write: {s.ask('F', 'w')}", f"F's open of /dev/tty: {s.ask('F', 't', 1.0)}",
+            f"L's tcgetpgrp on the slave: {s.group(s.ask('L', 'g'))}", f"tcgetpgrp on the master: {s.group(kit.attempt(os.tcgetpgrp, s.master))}",
+            f"the master reads: {rd(s.master)}", f"the master's write of 4 bytes: {kit.attempt(os.write, s.master, b'abc' + bytes([10]))}",
+            f"L opens the slave by its path with O_NOCTTY: {s.ask('L', 'o', 1.0)}", f"L's write of 10 bytes on that: {s.ask('L', 'w', 1.0)}",
+            f"the master reads then: {rd(s.master)}"]
+    aside.end()
+    return out
+
+
+def input_full(raw):
+    def f(s):
+        out = [f"F sets raw mode: {s.ask('F', 'R')}"] if raw else []
+        taken, last = 0, "65,536 bytes were taken"
+        while taken < 65536:
+            try:
+                n = os.write(s.master, b"a" * 256)
+            except OSError as e:
+                last = f"a write was refused with {kit.en(e.errno)}"
+                break
+            taken += n
+            if n < 256:
+                last = f"a write took {n} of 256 bytes, and the next write: {kit.attempt(os.write, s.master, b'a' * 256)}"
+                break
+        got = b""
+        while True:
+            try:
+                more = os.read(s.master, 65536)
+            except OSError:
+                break
+            if not more:
+                break
+            got += more
+        out += [f"bytes the master's writes took: {taken}", f"the writing ended when: {last}", f"bytes the master then read: {len(got)}",
+                f"of them the byte 7 (bell): {got.count(bytes([7]))}", f"F's read of the slave: {s.ask('F', 'r')}"]
+        return out
+    return f
+
+
+def pair():
+    LIBC.ptsname.restype = ctypes.c_char_p
+    out = []
+    ctypes.set_errno(0)
+    fd = LIBC.posix_openpt(os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+    out.append("posix_openpt with O_CLOEXEC: " + ("ok" if fd >= 0 else kit.en(ctypes.get_errno())))
+    if fd >= 0:
+        out.append(f"FD_CLOEXEC on that master: {'set' if fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC else 'clear'}")
+        os.close(fd)
+    master = LIBC.posix_openpt(os.O_RDWR | os.O_NOCTTY)
+    if master < 0:
+        return out + [f"posix_openpt: {kit.en(ctypes.get_errno())}"]
+    try:
+        out.append(f"FD_CLOEXEC on a master opened without O_CLOEXEC: {'set' if fcntl.fcntl(master, fcntl.F_GETFD) & fcntl.FD_CLOEXEC else 'clear'}")
+        name = (LIBC.ptsname(master) or b"").decode()
+        early, err = raw_open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK) if name else (-1, "no name")
+        out.append(f"an open of the slave before grantpt and unlockpt: {err or 'ok'}")
+        if early >= 0:
+            os.close(early)
+        out += [f"grantpt: {'ok' if LIBC.grantpt(master) == 0 else kit.en(ctypes.get_errno())}", f"unlockpt: {'ok' if LIBC.unlockpt(master) == 0 else kit.en(ctypes.get_errno())}"]
+        st = os.stat(name)
+        out += [f"the slave's mode: {st.st_mode & 0o7777:04o}", f"the slave's owner: {'the caller' if st.st_uid == os.getuid() else 'another user'}"]
+        slave, err = raw_open(name, os.O_RDWR | os.O_NOCTTY)
+        out.append(f"an open of the slave after them: {err or 'ok'}")
+        os.close(master)
+        master = -1
+        out.append(f"stat of the slave's path after the master's close, the slave open: {ok(os.stat, name)}")
+        if slave >= 0:
+            os.close(slave)
+        out.append(f"stat of it after the slave's close too: {ok(os.stat, name)}")
+        return out
+    finally:
+        if master >= 0:
+            os.close(master)
 
 
 def master_pgrp(s):
@@ -357,11 +488,6 @@ def exit_alone(s):
     return out
 
 
-def revoke(path):
-    ctypes.set_errno(0)
-    return "ok" if LIBC.revoke(path.encode()) == 0 else kit.en(ctypes.get_errno())
-
-
 def exit_wait(what):
     def f(s):
         out = [f"L writes 10 bytes: {s.ask('L', 'w')}"]
@@ -407,7 +533,10 @@ def exit_wait(what):
 
 
 CASES = [("signals", case(signals)), ("leader-killed", case(leader_killed)), ("clocal-set", case(clocal, "FBD", clocal=True)), ("clocal-clear", case(clocal, "FBD", clocal=False)),
-         ("master-pgrp", master_pgrp_case), ("outq", case(outq, "F"))]
+         ("master-pgrp", master_pgrp_case), ("outq", case(outq, "F")),
+         ("clocal-set-first-open", case(lambda s: clocal(s, False), "FBD", clocal=True)), ("clocal-clear-first-open", case(lambda s: clocal(s, False), "FBD", clocal=False)),
+         ("open-ctty", open_ctty(False)), ("open-ctty-noctty", open_ctty(True)), ("revoke-live", case(revoke_live, "FBD")),
+         ("input-full-cooked", case(input_full(False), "F")), ("input-full-raw", case(input_full(True), "F")), ("pair", pair)]
 CASES += [(f"slave-close-{w}", case(slave_close(w), "", nonblocking=(w == "unread-nonblocking"))) for w in ("unread", "unread-nonblocking", "read", "empty")]
 CASES += [(f"exit-alone-{w}", case(exit_alone, "", nonblocking=(w == "nonblocking"))) for w in ("blocking", "nonblocking")]
 CASES += [(f"exit-wait-{w}", case(exit_wait(w), "B", nonblocking=(w == "nonblocking"))) for w in ("none", "kill", "read", "close", "flush-in", "flush-out", "revoke", "nonblocking")]
